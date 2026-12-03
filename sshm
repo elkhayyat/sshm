@@ -1,0 +1,935 @@
+#!/usr/bin/env python3
+"""sshm - manage saved SSH hosts and authorized_keys from the terminal.
+
+Hosts live in ~/.ssh/config (so plain `ssh <alias>` keeps working).
+Allowed keys live in ~/.ssh/authorized_keys.
+Every write first saves the previous version as <file>.sshm-bak.
+
+Usage:
+  sshm                         interactive menu (hotkeys shown at the bottom)
+  sshm <alias> [ssh args...]   connect to a saved host
+  sshm ls                      list saved hosts
+  sshm add <alias> [user@]host[:port] [-i KEY] [-J JUMP] [-o Opt=Val ...] [-f]
+  sshm show <alias>            print a host's config block
+  sshm rm <alias>              remove a saved host
+  sshm edit                    open ~/.ssh/config in $EDITOR
+
+  sshm keys ls                 list keys allowed to log in to this machine
+  sshm keys add <pubkey | file.pub | github:USER> [-c COMMENT]
+  sshm keys rm <index | SHA256:fingerprint | comment>
+  sshm keys push <alias> [-i KEY.pub]   install your public key on a saved host
+
+Set SSHM_DIR to use a folder other than ~/.ssh.
+"""
+
+import argparse
+import base64
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+SSH_DIR = os.path.expanduser(os.environ.get("SSHM_DIR", "~/.ssh"))
+CONFIG = os.path.join(SSH_DIR, "config")
+AUTH_KEYS = os.path.join(SSH_DIR, "authorized_keys")
+SUBCOMMANDS = {"ls", "list", "add", "show", "rm", "remove", "edit", "keys", "help", "-h", "--help"}
+
+KEY_RE = re.compile(
+    r"(?:^|\s)((?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp\d+|sk-[\w@.-]+)"
+    r"(?:-cert-v01@openssh\.com)?)\s+([A-Za-z0-9+/]+={0,3})(?:\s+(.*))?$"
+)
+ALIAS_RE = re.compile(r"[\w.-]+")
+
+
+class SshmError(Exception):
+    pass
+
+
+def die(msg):
+    raise SshmError(msg)
+
+
+# ---------------------------------------------------------------- files
+
+def ensure_dir():
+    os.makedirs(SSH_DIR, mode=0o700, exist_ok=True)
+
+
+def read_lines(path):
+    try:
+        with open(path) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def write_lines(path, lines):
+    """Back up, then atomically replace the file with mode 600."""
+    ensure_dir()
+    if os.path.exists(path):
+        bak = f"{path}.sshm-bak"
+        shutil.copy2(path, bak)
+        os.chmod(bak, 0o600)
+    fd, tmp = tempfile.mkstemp(dir=SSH_DIR, prefix=".sshm-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(lines).rstrip("\n") + "\n" if lines else "")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def use_color():
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(text, code):
+    return f"\033[{code}m{text}\033[0m" if use_color() else text
+
+
+# ---------------------------------------------------------------- ssh config model
+
+class Block:
+    """One `Host`/`Match` section of ~/.ssh/config (or the preamble)."""
+
+    def __init__(self, header, lines):
+        self.header = header  # None for preamble, else ("host"|"match", [patterns])
+        self.lines = lines
+
+    @property
+    def aliases(self):
+        return self.header[1] if self.header and self.header[0] == "host" else []
+
+    def option_index(self, name):
+        for i, line in enumerate(self.lines[1:], 1):
+            s = line.strip()
+            if s and not s.startswith("#") and re.split(r"\s*=\s*|\s+", s, maxsplit=1)[0].lower() == name.lower():
+                return i
+        return None
+
+    def options(self):
+        opts = {}
+        for line in self.lines[1:]:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = re.split(r"\s*=\s*|\s+", s, maxsplit=1)
+            if len(parts) == 2:
+                opts.setdefault(parts[0].lower(), parts[1])
+        return opts
+
+    def set_options(self, pairs):
+        """Set (Name, value) pairs in place; an empty value removes the option."""
+        for name, value in pairs:
+            idx = self.option_index(name)
+            line = f"    {name} {value}"
+            if idx is not None:
+                if value:
+                    self.lines[idx] = line
+                else:
+                    del self.lines[idx]
+            elif value:
+                last = max(i for i, l in enumerate(self.lines) if l.strip())
+                self.lines.insert(last + 1, line)
+
+    def rename(self, old, new):
+        pats = self.header[1]
+        pats[pats.index(old)] = new
+        self.lines[0] = "Host " + " ".join(pats)
+
+    def drop_alias(self, alias):
+        self.header[1].remove(alias)
+        self.lines[0] = "Host " + " ".join(self.header[1])
+
+
+def parse_config():
+    blocks, cur = [], Block(None, [])
+    for line in read_lines(CONFIG):
+        m = re.match(r"\s*(host|match)(?:\s*=\s*|\s+)(.*)$", line, re.I)
+        if m:
+            blocks.append(cur)
+            cur = Block((m.group(1).lower(), m.group(2).split()), [line])
+        else:
+            cur.lines.append(line)
+    blocks.append(cur)
+    return blocks
+
+
+def save_config(blocks):
+    lines = []
+    for b in blocks:
+        body = list(b.lines)
+        while body and not body[-1].strip():
+            body.pop()
+        if not body:
+            continue
+        if lines:
+            lines.append("")
+        lines.extend(body)
+    write_lines(CONFIG, lines)
+
+
+def is_wild(pattern):
+    return any(ch in pattern for ch in "*?!")
+
+
+def saved_hosts(blocks=None):
+    """Concrete aliases (no wildcards), with their block."""
+    blocks = parse_config() if blocks is None else blocks
+    return [(a, b) for b in blocks for a in b.aliases if not is_wild(a)]
+
+
+def find_block(blocks, alias):
+    for b in blocks:
+        if alias in b.aliases:
+            return b
+    return None
+
+
+def describe(b):
+    o = b.options()
+    target = o.get("hostname", "")
+    if "user" in o:
+        target = f"{o['user']}@{target}"
+    if o.get("port", "22") != "22":
+        target += f":{o['port']}"
+    extra = []
+    if "identityfile" in o:
+        extra.append(f"key={o['identityfile']}")
+    if "proxyjump" in o:
+        extra.append(f"via={o['proxyjump']}")
+    return target, " ".join(extra)
+
+
+# ---------------------------------------------------------------- host operations
+
+def save_host(alias, pairs, old_alias=None):
+    """Create a host, or update `old_alias` (renaming it to `alias`).
+
+    `pairs` is a list of (OptionName, value); empty values remove the option.
+    Options not listed are left untouched when updating.
+    """
+    alias = alias.strip()
+    if not ALIAS_RE.fullmatch(alias):
+        die("alias may contain letters, digits, '.', '_' and '-' only")
+    values = {k.lower(): v.strip() for k, v in pairs}
+    port = values.get("port", "")
+    if port and not port.isdigit():
+        die(f"port must be a number, got '{port}'")
+    pairs = [(k, v.strip()) for k, v in pairs]
+    if values.get("identityfile"):
+        pairs.append(("IdentitiesOnly", "yes"))
+
+    blocks = parse_config()
+    clash = find_block(blocks, alias)
+    if old_alias:
+        b = find_block(blocks, old_alias)
+        if not b:
+            die(f"no saved host '{old_alias}'")
+        if alias != old_alias and clash:
+            die(f"'{alias}' already exists")
+        if alias != old_alias:
+            b.rename(old_alias, alias)
+            for other in blocks:  # keep jump-host references pointing at the renamed host
+                idx = other.option_index("ProxyJump")
+                if idx is not None:
+                    hops = other.options()["proxyjump"].split(",")
+                    if old_alias in hops:
+                        other.set_options([("ProxyJump", ",".join(alias if h == old_alias else h for h in hops))])
+        b.set_options(pairs)
+        if not b.options().get("hostname"):
+            die("HostName is required")
+    else:
+        if clash:
+            die(f"'{alias}' already exists")
+        if not values.get("hostname"):
+            die("HostName is required")
+        b = Block(("host", [alias]), [f"Host {alias}"])
+        b.set_options(pairs)
+        # Insert before the first wildcard/Match block so ssh's first-match-wins
+        # rule lets specific hosts override defaults such as `Host *`.
+        idx = next((i for i, x in enumerate(blocks)
+                    if x.header and (x.header[0] == "match" or any(is_wild(a) for a in x.aliases))),
+                   len(blocks))
+        blocks.insert(idx, b)
+    save_config(blocks)
+
+
+def remove_host(alias):
+    blocks = parse_config()
+    b = find_block(blocks, alias)
+    if not b:
+        die(f"no saved host '{alias}'")
+    if len(b.aliases) > 1:
+        b.drop_alias(alias)
+    else:
+        blocks.remove(b)
+    save_config(blocks)
+
+
+def parse_target(target):
+    user, _, rest = target.rpartition("@")
+    host, port = rest, None
+    if rest.startswith("["):  # [ipv6]:port
+        m = re.match(r"\[(.+)\](?::(\d+))?$", rest)
+        if not m:
+            die(f"bad target: {target}")
+        host, port = m.group(1), m.group(2)
+    elif rest.count(":") == 1:
+        host, port = rest.split(":")
+    if port and not port.isdigit():
+        die(f"bad port in {target}")
+    return user or "", host, port or ""
+
+
+# ---------------------------------------------------------------- authorized_keys operations
+
+def parse_key(line):
+    """Return (options, type, blob, comment) or None for a pubkey line."""
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return None
+    m = KEY_RE.search(s)
+    if not m:
+        return None
+    opts = s[: m.start(1)].strip()
+    ktype, blob, comment = m.group(1), m.group(2), (m.group(3) or "").strip()
+    try:
+        raw = base64.b64decode(blob, validate=True)
+        n = int.from_bytes(raw[:4], "big")
+        if raw[4:4 + n].decode() != ktype:
+            return None
+    except Exception:
+        return None
+    return opts, ktype, blob, comment
+
+
+def fingerprint(blob):
+    digest = hashlib.sha256(base64.b64decode(blob)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def load_keys():
+    """Return (all file lines, [(line_index, opts, type, blob, comment), ...])."""
+    lines = read_lines(AUTH_KEYS)
+    keys = [(i, *k) for i, line in enumerate(lines) if (k := parse_key(line))]
+    return lines, keys
+
+
+def fetch_github_keys(user):
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", user):
+        die(f"bad GitHub username: {user}")
+    url = f"https://github.com/{user}.keys"
+    if shutil.which("curl"):  # uses the system trust store, unlike some Python builds
+        r = subprocess.run(["curl", "-fsSL", "--max-time", "10", url], capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"could not fetch {url}: {r.stderr.strip()}")
+        data = r.stdout
+    else:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                data = resp.read().decode()
+        except Exception as e:
+            die(f"could not fetch {url}: {e}")
+    return [f"{l} github:{user}" for l in data.splitlines() if l.strip()]
+
+
+def key_candidates(src):
+    src = src.strip()
+    if src.startswith("github:"):
+        return fetch_github_keys(src[len("github:"):])
+    if os.path.isfile(os.path.expanduser(src)):
+        return read_lines(os.path.expanduser(src))
+    if src == "-":
+        return sys.stdin.read().splitlines()
+    return [src]
+
+
+def add_keys(candidates, comment=None):
+    """Append valid, new keys. Returns (added, already_present, invalid) lists of labels."""
+    if any("PRIVATE KEY" in x for x in candidates):
+        die("that is a private key; use the matching .pub file instead")
+    lines, keys = load_keys()
+    have = {k[3] for k in keys}
+    added, dup, bad = [], [], []
+    for cand in candidates:
+        k = parse_key(cand)
+        if not k:
+            if cand.strip() and not cand.strip().startswith("#"):
+                bad.append(cand[:60])
+            continue
+        opts, ktype, blob, cmt = k
+        cmt = comment or cmt
+        label = f"{fingerprint(blob)} {cmt}".strip()
+        if blob in have:
+            dup.append(label)
+            continue
+        lines.append(" ".join(p for p in (opts, ktype, blob, cmt) if p))
+        have.add(blob)
+        added.append(label)
+    if not added and not dup:
+        die("no valid public key found")
+    if added:
+        write_lines(AUTH_KEYS, lines)
+    return added, dup, bad
+
+
+def remove_key_lines(line_indexes):
+    lines = read_lines(AUTH_KEYS)
+    write_lines(AUTH_KEYS, [l for i, l in enumerate(lines) if i not in set(line_indexes)])
+
+
+def push_argv(alias, identity=None):
+    if not find_block(parse_config(), alias):
+        die(f"no saved host '{alias}'")
+    pub = os.path.expanduser(identity) if identity else None
+    if not pub:
+        for name in ("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"):
+            p = os.path.join(os.path.expanduser("~/.ssh"), name)
+            if os.path.exists(p):
+                pub = p
+                break
+    if pub and not pub.endswith(".pub"):
+        pub += ".pub"
+    if not pub or not os.path.exists(pub):
+        die("no public key found; create one with: ssh-keygen -t ed25519")
+    if shutil.which("ssh-copy-id"):
+        return ["ssh-copy-id", "-i", pub, alias]
+    key = open(pub).read().strip()
+    remote = ("umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && "
+              "grep -qxF \"$K\" ~/.ssh/authorized_keys || echo \"$K\" >> ~/.ssh/authorized_keys")
+    return ["ssh", alias, f"K='{key}'; {remote}"]
+
+
+# ---------------------------------------------------------------- interactive menu
+
+HOST_FIELDS = [("Alias", None), ("HostName", "HostName"), ("User", "User"), ("Port", "Port"),
+               ("IdentityFile", "IdentityFile"), ("ProxyJump", "ProxyJump")]
+HOSTS_HELP = [("enter", "connect"), ("a", "add"), ("e", "edit"), ("d", "delete"), ("p", "push key"),
+              ("/", "filter"), ("tab", "keys"), ("q", "quit")]
+KEYS_HELP = [("a", "add"), ("d", "delete"), ("tab", "hosts"), ("q", "quit")]
+
+
+class Menu:
+    def __init__(self, scr):
+        import curses
+        self.cu = curses
+        self.scr = scr
+        self.view = "hosts"
+        self.sel = {"hosts": 0, "keys": 0}
+        self.top = 0
+        self.filter = ""
+        self.filtering = False
+        self.msg, self.msg_ok = "", True
+        curses.curs_set(0)
+        scr.keypad(True)
+        try:  # free ctrl-s / ctrl-q from terminal flow control so ctrl-s can save forms
+            import termios
+            attrs = termios.tcgetattr(sys.stdin.fileno())
+            attrs[0] &= ~termios.IXON
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, attrs)
+        except Exception:
+            pass
+        try:
+            curses.use_default_colors()
+            for i, col in enumerate((curses.COLOR_CYAN, curses.COLOR_YELLOW, curses.COLOR_RED,
+                                     curses.COLOR_GREEN), 1):
+                curses.init_pair(i, col, -1)
+            self.CYAN, self.YELLOW, self.RED, self.GREEN = (curses.color_pair(i) for i in range(1, 5))
+        except curses.error:
+            self.CYAN = self.YELLOW = self.RED = self.GREEN = 0
+
+    # -- drawing helpers
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                self.scr.addnstr(y, x, text, max(0, w - x - (1 if y == h - 1 else 0)), attr)
+            except self.cu.error:
+                pass
+
+    def status(self, text, ok=True):
+        self.msg, self.msg_ok = text, ok
+
+    def draw_help(self, items):
+        h, w = self.scr.getmaxyx()
+        x = 1
+        for key, label in items:
+            if x + len(key) + len(label) + 3 > w:
+                break
+            self.put(h - 1, x, key, self.cu.A_REVERSE | self.cu.A_BOLD)
+            self.put(h - 1, x + len(key) + 1, label, self.cu.A_DIM)
+            x += len(key) + len(label) + 3
+
+    # -- data
+    def host_rows(self):
+        rows = []
+        for alias, b in saved_hosts():
+            target, extra = describe(b)
+            if self.filter.lower() in f"{alias} {target}".lower():
+                rows.append((alias, target, extra))
+        return rows
+
+    def key_rows(self):
+        return load_keys()[1]
+
+    # -- main loop
+    def run(self):
+        while True:
+            rows = self.host_rows() if self.view == "hosts" else self.key_rows()
+            n = len(rows)
+            sel = self.sel[self.view] = max(0, min(self.sel[self.view], n - 1))
+            self.draw(rows, sel)
+            try:
+                ch = self.scr.get_wch()
+            except KeyboardInterrupt:
+                return None
+            if ch == self.cu.KEY_RESIZE:
+                continue
+            if self.filtering:
+                self.on_filter_key(ch)
+                continue
+            self.status("")
+            # navigation, shared by both views
+            h = self.scr.getmaxyx()[0]
+            page = max(1, h - 5)
+            moves = {self.cu.KEY_UP: -1, "k": -1, self.cu.KEY_DOWN: 1, "j": 1,
+                     self.cu.KEY_PPAGE: -page, self.cu.KEY_NPAGE: page}
+            if ch in moves:
+                self.sel[self.view] = max(0, min(n - 1, sel + moves[ch]))
+                continue
+            if ch in ("g", self.cu.KEY_HOME):
+                self.sel[self.view] = 0
+                continue
+            if ch in ("G", self.cu.KEY_END):
+                self.sel[self.view] = n - 1
+                continue
+            if ch in ("q", "\x1b"):
+                if self.view == "hosts" and self.filter and ch == "\x1b":
+                    self.filter = ""
+                    continue
+                return None
+            if ch == "\t":
+                self.view = "keys" if self.view == "hosts" else "hosts"
+                self.top = 0
+                continue
+            try:
+                if self.view == "hosts":
+                    result = self.on_host_key(ch, rows[sel] if rows else None)
+                    if result:
+                        return result
+                else:
+                    self.on_keys_key(ch, rows[sel] if rows else None)
+            except SshmError as e:
+                self.status(str(e), ok=False)
+
+    def draw(self, rows, sel):
+        cu, scr = self.cu, self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        # tabs
+        self.put(0, 1, "sshm", cu.A_BOLD)
+        x = 7
+        for name, label in (("hosts", f" Hosts ({len(saved_hosts())}) "), ("keys", f" Allowed keys ({len(load_keys()[1])}) ")):
+            self.put(0, x, label, cu.A_REVERSE | cu.A_BOLD if self.view == name else cu.A_DIM)
+            x += len(label) + 1
+        if self.view == "hosts" and (self.filter or self.filtering):
+            self.put(0, x + 1, f"/{self.filter}" + ("_" if self.filtering else ""), self.YELLOW)
+
+        body_h = max(1, h - 4)
+        if sel < self.top:
+            self.top = sel
+        elif sel >= self.top + body_h:
+            self.top = sel - body_h + 1
+        if not rows:
+            empty = ("No hosts match the filter." if self.filter else "No saved hosts yet. Press a to add one.") \
+                if self.view == "hosts" else f"No keys in {AUTH_KEYS}. Press a to allow one."
+            self.put(2, 2, empty, cu.A_DIM)
+        if self.view == "hosts":
+            aw = max([len(r[0]) for r in rows] + [5])
+            tw = max([len(r[1]) for r in rows] + [6])
+            for i, (alias, target, extra) in enumerate(rows[self.top:self.top + body_h]):
+                y, hl = 2 + i, (self.top + i == sel)
+                base = cu.A_REVERSE if hl else 0
+                if hl:
+                    self.put(y, 0, " " * w, base)
+                self.put(y, 1, ">" if hl else " ", base | cu.A_BOLD)
+                self.put(y, 3, alias.ljust(aw), base | cu.A_BOLD | self.CYAN)
+                self.put(y, 5 + aw, target.ljust(tw), base)
+                self.put(y, 7 + aw + tw, extra, base | cu.A_DIM)
+        else:
+            for i, (_, opts, ktype, blob, cmt) in enumerate(rows[self.top:self.top + body_h]):
+                y, hl = 2 + i, (self.top + i == sel)
+                base = cu.A_REVERSE if hl else 0
+                if hl:
+                    self.put(y, 0, " " * w, base)
+                short = ktype.replace("ssh-", "").replace("ecdsa-sha2-", "ecdsa-")
+                self.put(y, 1, ">" if hl else " ", base | cu.A_BOLD)
+                self.put(y, 3, f"{short:<10}", base)
+                self.put(y, 14, cmt or "(no comment)", base | cu.A_BOLD | self.CYAN)
+                col = 14 + max(24, len(cmt or "(no comment)") + 2)
+                self.put(y, col, fingerprint(blob), base | cu.A_DIM)
+                if opts:
+                    self.put(y, col + 52, f"[{opts}]", base | self.YELLOW)
+        if self.msg:
+            self.put(h - 2, 1, self.msg, (self.GREEN if self.msg_ok else self.RED) | cu.A_BOLD)
+        if self.filtering:
+            self.draw_help([("type", "to filter"), ("enter", "keep"), ("esc", "clear")])
+        else:
+            self.draw_help(HOSTS_HELP if self.view == "hosts" else KEYS_HELP)
+        scr.refresh()
+
+    def on_filter_key(self, ch):
+        if ch in ("\n", "\r", self.cu.KEY_ENTER):
+            self.filtering = False
+        elif ch == "\x1b":
+            self.filtering, self.filter = False, ""
+        elif ch in (self.cu.KEY_BACKSPACE, "\x7f", "\b"):
+            self.filter = self.filter[:-1]
+        elif isinstance(ch, str) and ch.isprintable():
+            self.filter += ch
+            self.sel["hosts"] = 0
+
+    def on_host_key(self, ch, row):
+        alias = row[0] if row else None
+        if ch == "/":
+            self.filtering = True
+        elif ch == "a":
+            vals = self.form("Add host", [(label, "") for label, _ in HOST_FIELDS])
+            if vals:
+                save_host(vals[0], [(opt, v) for (_, opt), v in zip(HOST_FIELDS[1:], vals[1:])])
+                self.filter = ""
+                self.select_host(vals[0].strip())
+                self.status(f"Saved {vals[0].strip()}")
+        elif not alias:
+            if ch in ("\n", "\r", self.cu.KEY_ENTER, "l", "e", "d", "p"):
+                self.status("No host selected", ok=False)
+        elif ch in ("\n", "\r", self.cu.KEY_ENTER, "l", self.cu.KEY_RIGHT):
+            return ("connect", alias)
+        elif ch == "e":
+            b = find_block(parse_config(), alias)
+            o = b.options()
+            fields = [("Alias", alias)] + [(label, o.get(opt.lower(), "")) for label, opt in HOST_FIELDS[1:]]
+            vals = self.form(f"Edit {alias}", fields)
+            if vals:
+                save_host(vals[0], [(opt, v) for (_, opt), v in zip(HOST_FIELDS[1:], vals[1:])], old_alias=alias)
+                self.select_host(vals[0].strip())
+                self.status(f"Saved {vals[0].strip()}")
+        elif ch == "d":
+            if self.confirm(f"Delete host '{alias}'?"):
+                remove_host(alias)
+                self.status(f"Deleted {alias}")
+        elif ch == "p":
+            if self.confirm(f"Install your public key on '{alias}'?"):
+                rc = self.run_outside(push_argv(alias))
+                self.status(f"Key installed on {alias}" if rc == 0 else f"Push to {alias} failed (exit {rc})",
+                            ok=rc == 0)
+        return None
+
+    def on_keys_key(self, ch, row):
+        if ch == "a":
+            vals = self.form("Allow a public key", [
+                ("Key", ""), ("Comment", "")],
+                hint="Key: paste a public key, a path to a .pub file, or github:USERNAME")
+            if vals and vals[0].strip():
+                added, dup, bad = add_keys(key_candidates(vals[0]), vals[1].strip() or None)
+                parts = []
+                if added:
+                    parts.append(f"Allowed {len(added)} key(s)")
+                if dup:
+                    parts.append(f"{len(dup)} already allowed")
+                if bad:
+                    parts.append(f"{len(bad)} invalid skipped")
+                self.status(", ".join(parts), ok=bool(added))
+        elif ch == "d" and row:
+            label = row[4] or fingerprint(row[3])
+            if self.confirm(f"Revoke '{label}'? It will no longer be able to log in."):
+                remove_key_lines([row[0]])
+                self.status(f"Revoked {label}")
+
+    def select_host(self, alias):
+        for i, (a, _) in enumerate(saved_hosts()):
+            if a == alias:
+                self.sel["hosts"] = i
+
+    # -- widgets
+    def confirm(self, question):
+        h, w = self.scr.getmaxyx()
+        self.put(h - 2, 0, " " * w)
+        self.put(h - 2, 1, f"{question} [y/N]", self.YELLOW | self.cu.A_BOLD)
+        self.scr.refresh()
+        try:
+            return self.scr.get_wch() in ("y", "Y")
+        except KeyboardInterrupt:
+            return False
+
+    def form(self, title, fields, hint=None):
+        """Edit a list of (label, value). Returns the values, or None if cancelled."""
+        cu, scr = self.cu, self.scr
+        vals = [v for _, v in fields]
+        idx = 0
+        lw = max(len(l) for l, _ in fields)
+        cu.curs_set(1)
+        try:
+            while True:
+                scr.erase()
+                h, w = scr.getmaxyx()
+                self.put(0, 1, title, cu.A_BOLD)
+                if hint:
+                    self.put(1, 1, hint, cu.A_DIM)
+                fw = max(10, w - lw - 6)
+                for i, (label, _) in enumerate(fields):
+                    y = 3 + i * 2
+                    self.put(y, 1, label.rjust(lw), cu.A_BOLD if i == idx else cu.A_DIM)
+                    shown = vals[i][-(fw - 1):]
+                    self.put(y, lw + 3, shown.ljust(fw), cu.A_UNDERLINE | (self.CYAN if i == idx else 0))
+                self.draw_help([("enter", "next"), ("ctrl-s", "save"), ("tab", "next"), ("shift-tab", "back"),
+                                ("ctrl-u", "clear"), ("esc", "cancel")])
+                cy = 3 + idx * 2
+                try:
+                    scr.move(cy, lw + 3 + min(len(vals[idx]), fw - 1))
+                except cu.error:
+                    pass
+                scr.refresh()
+                try:
+                    ch = scr.get_wch()
+                except KeyboardInterrupt:
+                    return None
+                if ch == "\x1b":
+                    return None
+                if ch in ("\n", "\r", cu.KEY_ENTER):
+                    if idx == len(fields) - 1:
+                        return vals
+                    idx += 1
+                elif ch in ("\t", cu.KEY_DOWN):
+                    idx = (idx + 1) % len(fields)
+                elif ch in (cu.KEY_BTAB, cu.KEY_UP):
+                    idx = (idx - 1) % len(fields)
+                elif ch in (cu.KEY_BACKSPACE, "\x7f", "\b"):
+                    vals[idx] = vals[idx][:-1]
+                elif ch == "\x15":  # ctrl-u
+                    vals[idx] = ""
+                elif ch == "\x13":  # ctrl-s
+                    return vals
+                elif isinstance(ch, str) and ch.isprintable():
+                    vals[idx] += ch
+        finally:
+            cu.curs_set(0)
+
+    def run_outside(self, argv):
+        """Leave the menu, run an interactive command, then come back."""
+        self.cu.def_prog_mode()
+        self.cu.endwin()
+        try:
+            rc = subprocess.call(argv)
+            input("\nPress Enter to go back to sshm...")
+        except KeyboardInterrupt:
+            rc = 130
+        self.cu.reset_prog_mode()
+        self.scr.refresh()
+        return rc
+
+
+def interactive():
+    import curses
+    os.environ.setdefault("ESCDELAY", "25")
+    result = curses.wrapper(lambda scr: Menu(scr).run())
+    if result and result[0] == "connect":
+        os.execvp("ssh", ["ssh", result[1]])
+
+
+# ---------------------------------------------------------------- CLI commands
+
+def cmd_ls(_args):
+    hosts = saved_hosts()
+    if not hosts:
+        print("No saved hosts. Add one with: sshm add <alias> user@host")
+        return
+    width = max(len(a) for a, _ in hosts)
+    for alias, b in hosts:
+        target, extra = describe(b)
+        print(f"{c(alias.ljust(width), '1;36')}  {target}  {c(extra, '2')}".rstrip())
+
+
+def cmd_add(args):
+    user, host, port = parse_target(args.target)
+    pairs = [("HostName", host), ("User", user), ("Port", "" if port == "22" else port)]
+    if args.identity:
+        if not os.path.exists(os.path.expanduser(args.identity)):
+            print(f"sshm: warning: {args.identity} does not exist yet", file=sys.stderr)
+        pairs.append(("IdentityFile", args.identity))
+    if args.jump:
+        pairs.append(("ProxyJump", args.jump))
+    for opt in args.option or []:
+        k, sep, v = opt.partition("=")
+        if not sep or not k.strip():
+            die(f"bad option '{opt}', expected Name=Value")
+        pairs.append((k.strip(), v.strip()))
+    exists = find_block(parse_config(), args.alias)
+    if exists and not args.force:
+        die(f"'{args.alias}' already exists (use -f to update it)")
+    save_host(args.alias, pairs, old_alias=args.alias if exists else None)
+    print(f"{'Updated' if exists else 'Saved'} {c(args.alias, '1;36')} -> {args.target}")
+
+
+def cmd_show(args):
+    b = find_block(parse_config(), args.alias)
+    if not b:
+        die(f"no saved host '{args.alias}'")
+    print("\n".join(b.lines).rstrip())
+
+
+def cmd_rm(args):
+    remove_host(args.alias)
+    print(f"Removed {args.alias}")
+
+
+def cmd_edit(_args):
+    ensure_dir()
+    if not os.path.exists(CONFIG):
+        write_lines(CONFIG, [])
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    subprocess.call([*editor.split(), CONFIG])
+
+
+def cmd_keys_ls(_args):
+    _, keys = load_keys()
+    if not keys:
+        print(f"No keys in {AUTH_KEYS}")
+        return
+    for n, (_, opts, ktype, blob, comment) in enumerate(keys, 1):
+        short = ktype.replace("ssh-", "").replace("ecdsa-sha2-", "ecdsa-")
+        line = f"{c(str(n).rjust(3), '2')}  {short:<10} {fingerprint(blob)}  {c(comment or '(no comment)', '1;36')}"
+        if opts:
+            line += f"  {c('[' + opts + ']', '33')}"
+        print(line)
+
+
+def cmd_keys_add(args):
+    added, dup, bad = add_keys(key_candidates(args.key), args.comment)
+    for label in bad:
+        print(f"sshm: skipped invalid key: {label}...", file=sys.stderr)
+    for label in dup:
+        print(f"Already allowed: {label}")
+    for label in added:
+        print(f"Allowed {label}")
+
+
+def cmd_keys_rm(args):
+    _, keys = load_keys()
+    sel = args.selector
+    if sel.isdigit():
+        n = int(sel)
+        if not 1 <= n <= len(keys):
+            die(f"no key #{n} (see: sshm keys ls)")
+        matches = [keys[n - 1]]
+    elif sel.startswith("SHA256:"):
+        matches = [k for k in keys if fingerprint(k[3]) == sel]
+    else:
+        matches = [k for k in keys if k[4] == sel]
+    if not matches:
+        die(f"no key matches '{sel}'")
+    if len(matches) > 1 and not args.all:
+        die(f"{len(matches)} keys match '{sel}'; use an index or --all")
+    for _, _, ktype, blob, comment in matches:
+        print(f"  {ktype} {fingerprint(blob)} {comment}")
+    if not args.yes:
+        try:
+            if input("Remove these keys? They will no longer be able to log in. [y/N] ").lower() != "y":
+                print("Cancelled")
+                return
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled")
+            return
+    remove_key_lines([m[0] for m in matches])
+    print(f"Removed {len(matches)} key(s)")
+
+
+def cmd_keys_push(args):
+    argv = push_argv(args.alias, args.identity)
+    os.execvp(argv[0], argv)
+
+
+def connect(alias, extra):
+    if not find_block(parse_config(), alias):
+        die(f"no saved host '{alias}' (see: sshm ls)")
+    os.execvp("ssh", ["ssh", alias, *extra])
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="sshm", description="Manage saved SSH hosts and authorized_keys. "
+                                "Run without arguments for the interactive menu.")
+    sub = p.add_subparsers(dest="cmd")
+
+    sub.add_parser("ls", aliases=["list"], help="list saved hosts").set_defaults(fn=cmd_ls)
+
+    a = sub.add_parser("add", help="save a host (or update one with -f)")
+    a.add_argument("alias")
+    a.add_argument("target", help="[user@]host[:port]")
+    a.add_argument("-i", "--identity", help="private key file to use")
+    a.add_argument("-J", "--jump", help="jump host (ProxyJump)")
+    a.add_argument("-o", "--option", action="append", help="extra Name=Value ssh option")
+    a.add_argument("-f", "--force", action="store_true", help="update an existing alias")
+    a.set_defaults(fn=cmd_add)
+
+    s = sub.add_parser("show", help="print a host's config")
+    s.add_argument("alias")
+    s.set_defaults(fn=cmd_show)
+
+    r = sub.add_parser("rm", aliases=["remove"], help="remove a saved host")
+    r.add_argument("alias")
+    r.set_defaults(fn=cmd_rm)
+
+    sub.add_parser("edit", help="open ssh config in $EDITOR").set_defaults(fn=cmd_edit)
+
+    k = sub.add_parser("keys", help="manage authorized_keys")
+    ks = k.add_subparsers(dest="kcmd")
+    ks.add_parser("ls", aliases=["list"], help="list allowed keys").set_defaults(fn=cmd_keys_ls)
+    ka = ks.add_parser("add", help="allow a public key")
+    ka.add_argument("key", help="key text, path to .pub, '-' for stdin, or github:USER")
+    ka.add_argument("-c", "--comment", help="override the key comment")
+    ka.set_defaults(fn=cmd_keys_add)
+    kr = ks.add_parser("rm", aliases=["remove"], help="revoke a key")
+    kr.add_argument("selector", help="index, SHA256 fingerprint, or exact comment")
+    kr.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    kr.add_argument("--all", action="store_true", help="remove every key matching the comment")
+    kr.set_defaults(fn=cmd_keys_rm)
+    kp = ks.add_parser("push", help="install your public key on a saved host")
+    kp.add_argument("alias")
+    kp.add_argument("-i", "--identity", help="public key to send (default: ~/.ssh/id_ed25519.pub)")
+    kp.set_defaults(fn=cmd_keys_push)
+    k.set_defaults(fn=cmd_keys_ls)
+    return p
+
+
+def main(argv):
+    if not argv:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            interactive()
+        else:
+            cmd_ls(None)
+        return
+    if argv[0] not in SUBCOMMANDS:
+        connect(argv[0], argv[1:])
+        return
+    args = build_parser().parse_args(argv)
+    if not getattr(args, "fn", None):
+        build_parser().print_help()
+        return
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except SshmError as e:
+        print(f"sshm: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
