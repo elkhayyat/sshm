@@ -8,6 +8,7 @@ Every write first saves the previous version as <file>.sshm-bak.
 Usage:
   sshm                         interactive menu (hotkeys shown at the bottom)
   sshm <alias> [ssh args...]   connect to a saved host
+  sshm [user@]host[:port] [ssh args...]   connect to a host that is not saved
   sshm ls                      list saved hosts
   sshm add <alias> [user@]host[:port] [-i KEY] [-J JUMP] [-o Opt=Val ...] [-f]
   sshm show <alias>            print a host's config block
@@ -288,6 +289,27 @@ def parse_target(target):
     return user or "", host, port or ""
 
 
+def direct_argv(target, identity=""):
+    """ssh command line for a saved alias or an unsaved [user@]host[:port]."""
+    target, identity = target.strip(), identity.strip()
+    if not target:
+        die("enter a host to connect to")
+    if find_block(parse_config(), target):
+        user, host, port = "", target, ""
+    else:
+        user, host, port = parse_target(target)
+    if not host or host.startswith("-") or any(ch.isspace() for ch in user + host):
+        die(f"bad host: {target}")
+    argv = ["ssh"]
+    if port:
+        argv += ["-p", port]
+    if user:
+        argv += ["-l", user]
+    if identity:
+        argv += ["-i", os.path.expanduser(identity), "-o", "IdentitiesOnly=yes"]
+    return argv + [host]
+
+
 # ---------------------------------------------------------------- authorized_keys operations
 
 def parse_key(line):
@@ -411,9 +433,34 @@ def push_argv(alias, identity=None):
 
 HOST_FIELDS = [("Alias", None), ("HostName", "HostName"), ("User", "User"), ("Port", "Port"),
                ("IdentityFile", "IdentityFile"), ("ProxyJump", "ProxyJump")]
-HOSTS_HELP = [("enter", "connect"), ("a", "add"), ("e", "edit"), ("d", "delete"), ("p", "push key"),
-              ("/", "filter"), ("tab", "keys"), ("q", "quit")]
+HOSTS_HELP = [("enter", "connect"), ("c", "connect to..."), ("a", "add"), ("e", "edit"), ("d", "delete"),
+              ("p", "push key"), ("/", "filter"), ("tab", "keys"), ("q", "quit")]
 KEYS_HELP = [("a", "add"), ("d", "delete"), ("tab", "hosts"), ("q", "quit")]
+PASTE_ON, PASTE_OFF, PASTE_END = "\x1b[?2004h", "\x1b[?2004l", "\x1b[201~"
+
+
+def clean_paste(text):
+    """Pasted text as one field value: line breaks and control characters dropped, ends trimmed."""
+    return "".join(ch for ch in text if ch.isprintable()).strip()
+
+
+def set_bracketed_paste(on):
+    """Ask the terminal to wrap pastes in markers, so pasted text is never read as hotkeys."""
+    sys.stdout.write(PASTE_ON if on else PASTE_OFF)
+    sys.stdout.flush()
+
+
+def host_form_pairs(vals):
+    """Turn Add/Edit form values into (alias, pairs). HostName may be typed as [user@]host[:port]."""
+    alias, hostname, user, port, identity, jump = (v.strip() for v in vals)
+    if hostname:
+        t_user, hostname, t_port = parse_target(hostname)
+        for label, given, parsed in (("User", user, t_user), ("Port", port, t_port)):
+            if given and parsed and given != parsed:
+                die(f"{label} is '{given}' but HostName says '{parsed}'")
+        user, port = user or t_user, port or t_port
+    return alias, [("HostName", hostname), ("User", user), ("Port", port),
+                   ("IdentityFile", identity), ("ProxyJump", jump)]
 
 
 class Menu:
@@ -457,6 +504,47 @@ class Menu:
     def status(self, text, ok=True):
         self.msg, self.msg_ok = text, ok
 
+    # -- input
+    def next_char(self, wait_ms):
+        """The next typed character within `wait_ms`, or None (special keys count as None)."""
+        self.scr.timeout(wait_ms)
+        try:
+            ch = self.scr.get_wch()
+        except self.cu.error:
+            return None
+        finally:
+            self.scr.timeout(-1)
+        return ch if isinstance(ch, str) else None
+
+    def getkey(self):
+        """Read one key: a str or curses key code, ("paste", text) for pasted text,
+        or None for an escape sequence curses does not know (Alt+key, unmapped keys)."""
+        ch = self.scr.get_wch()
+        if ch != "\x1b":
+            return ch
+        first = self.next_char(30)
+        if first is None:
+            return "\x1b"  # a lone Esc
+        if first not in "[O":
+            return None  # Alt+key
+        seq = first
+        while True:  # CSI: parameter bytes, then one final byte in @..~; SS3: one byte
+            c = self.next_char(50)
+            if c is None:
+                break
+            seq += c
+            if first == "O" or "@" <= c <= "~":
+                break
+        if seq != "[200~":
+            return None
+        text = ""
+        while not text.endswith(PASTE_END):
+            c = self.next_char(200)
+            if c is None:
+                break
+            text += c
+        return ("paste", text[:-len(PASTE_END)] if text.endswith(PASTE_END) else text)
+
     def draw_help(self, items):
         h, w = self.scr.getmaxyx()
         x = 1
@@ -487,13 +575,15 @@ class Menu:
             sel = self.sel[self.view] = max(0, min(self.sel[self.view], n - 1))
             self.draw(rows, sel)
             try:
-                ch = self.scr.get_wch()
+                ch = self.getkey()
             except KeyboardInterrupt:
                 return None
             if ch == self.cu.KEY_RESIZE:
                 continue
             if self.filtering:
                 self.on_filter_key(ch)
+                continue
+            if ch is None or isinstance(ch, tuple):  # unknown sequence or a paste outside a text field
                 continue
             self.status("")
             # navigation, shared by both views
@@ -586,7 +676,10 @@ class Menu:
         scr.refresh()
 
     def on_filter_key(self, ch):
-        if ch in ("\n", "\r", self.cu.KEY_ENTER):
+        if isinstance(ch, tuple):
+            self.filter += clean_paste(ch[1])
+            self.sel["hosts"] = 0
+        elif ch in ("\n", "\r", self.cu.KEY_ENTER):
             self.filtering = False
         elif ch == "\x1b":
             self.filtering, self.filter = False, ""
@@ -600,27 +693,31 @@ class Menu:
         alias = row[0] if row else None
         if ch == "/":
             self.filtering = True
+        elif ch == "c":
+            return self.form("Connect to a host", [("Host", ""), ("IdentityFile", ""), ("Save as", "")],
+                             hint="Host: [user@]host[:port] or a saved alias. "
+                                  "Fill in Save as to keep it in your hosts.",
+                             submit=self.submit_connect)
         elif ch == "a":
-            vals = self.form("Add host", [(label, "") for label, _ in HOST_FIELDS])
-            if vals:
-                save_host(vals[0], [(opt, v) for (_, opt), v in zip(HOST_FIELDS[1:], vals[1:])])
+            saved = self.form("Add host", [(label, "") for label, _ in HOST_FIELDS],
+                              hint="HostName also accepts user@host:port.", submit=self.submit_host)
+            if saved:
                 self.filter = ""
-                self.select_host(vals[0].strip())
-                self.status(f"Saved {vals[0].strip()}")
+                self.select_host(saved)
+                self.status(f"Saved {saved}")
         elif not alias:
             if ch in ("\n", "\r", self.cu.KEY_ENTER, "l", "e", "d", "p"):
                 self.status("No host selected", ok=False)
         elif ch in ("\n", "\r", self.cu.KEY_ENTER, "l", self.cu.KEY_RIGHT):
-            return ("connect", alias)
+            return ["ssh", alias]
         elif ch == "e":
-            b = find_block(parse_config(), alias)
-            o = b.options()
+            o = find_block(parse_config(), alias).options()
             fields = [("Alias", alias)] + [(label, o.get(opt.lower(), "")) for label, opt in HOST_FIELDS[1:]]
-            vals = self.form(f"Edit {alias}", fields)
-            if vals:
-                save_host(vals[0], [(opt, v) for (_, opt), v in zip(HOST_FIELDS[1:], vals[1:])], old_alias=alias)
-                self.select_host(vals[0].strip())
-                self.status(f"Saved {vals[0].strip()}")
+            saved = self.form(f"Edit {alias}", fields, hint="HostName also accepts user@host:port.",
+                              submit=lambda vals: self.submit_host(vals, old_alias=alias))
+            if saved:
+                self.select_host(saved)
+                self.status(f"Saved {saved}")
         elif ch == "d":
             if self.confirm(f"Delete host '{alias}'?"):
                 remove_host(alias)
@@ -634,24 +731,48 @@ class Menu:
 
     def on_keys_key(self, ch, row):
         if ch == "a":
-            vals = self.form("Allow a public key", [
-                ("Key", ""), ("Comment", "")],
-                hint="Key: paste a public key, a path to a .pub file, or github:USERNAME")
-            if vals and vals[0].strip():
-                added, dup, bad = add_keys(key_candidates(vals[0]), vals[1].strip() or None)
-                parts = []
-                if added:
-                    parts.append(f"Allowed {len(added)} key(s)")
-                if dup:
-                    parts.append(f"{len(dup)} already allowed")
-                if bad:
-                    parts.append(f"{len(bad)} invalid skipped")
-                self.status(", ".join(parts), ok=bool(added))
+            result = self.form("Allow a public key", [("Key", ""), ("Comment", "")],
+                               hint="Key: paste a public key, a path to a .pub file, or github:USERNAME",
+                               submit=self.submit_key)
+            if result:
+                self.status(*result)
         elif ch == "d" and row:
             label = row[4] or fingerprint(row[3])
             if self.confirm(f"Revoke '{label}'? It will no longer be able to log in."):
                 remove_key_lines([row[0]])
                 self.status(f"Revoked {label}")
+
+    # -- form submit handlers: each raises SshmError to keep its form open with the message
+    @staticmethod
+    def submit_host(vals, old_alias=None):
+        alias, pairs = host_form_pairs(vals)
+        save_host(alias, pairs, old_alias=old_alias)
+        return alias
+
+    @staticmethod
+    def submit_connect(vals):
+        target, identity, save_as = (v.strip() for v in vals)
+        argv = direct_argv(target, identity)
+        if not save_as:
+            return argv
+        if find_block(parse_config(), target):
+            die(f"'{target}' is already saved; leave Save as empty")
+        user, host, port = parse_target(target)
+        save_host(save_as, [("HostName", host), ("User", user), ("Port", port), ("IdentityFile", identity)])
+        return ["ssh", save_as]
+
+    @staticmethod
+    def submit_key(vals):
+        src, comment = (v.strip() for v in vals)
+        if not src:
+            die("enter a key, a .pub path, or github:USERNAME")
+        added, dup, bad = add_keys(key_candidates(src), comment or None)
+        parts = [f"Allowed {len(added)} key(s)"] if added else []
+        if dup:
+            parts.append(f"{len(dup)} already allowed")
+        if bad:
+            parts.append(f"{len(bad)} invalid skipped")
+        return ", ".join(parts), bool(added)
 
     def select_host(self, alias):
         for i, (a, _) in enumerate(saved_hosts()):
@@ -665,15 +786,21 @@ class Menu:
         self.put(h - 2, 1, f"{question} [y/N]", self.YELLOW | self.cu.A_BOLD)
         self.scr.refresh()
         try:
-            return self.scr.get_wch() in ("y", "Y")
+            return self.getkey() in ("y", "Y")
         except KeyboardInterrupt:
             return False
 
-    def form(self, title, fields, hint=None):
-        """Edit a list of (label, value). Returns the values, or None if cancelled."""
+    def form(self, title, fields, hint=None, submit=None):
+        """Edit a list of (label, value).
+
+        On save, returns `submit(values)`, or the values when there is no `submit`.
+        If `submit` raises SshmError, its message is shown and the form stays open
+        with everything typed so far. Returns None if cancelled.
+        """
         cu, scr = self.cu, self.scr
         vals = [v for _, v in fields]
         idx = 0
+        error = ""
         lw = max(len(l) for l, _ in fields)
         cu.curs_set(1)
         try:
@@ -689,6 +816,8 @@ class Menu:
                     self.put(y, 1, label.rjust(lw), cu.A_BOLD if i == idx else cu.A_DIM)
                     shown = vals[i][-(fw - 1):]
                     self.put(y, lw + 3, shown.ljust(fw), cu.A_UNDERLINE | (self.CYAN if i == idx else 0))
+                if error:
+                    self.put(h - 2, 1, error, self.RED | cu.A_BOLD)
                 self.draw_help([("enter", "next"), ("ctrl-s", "save"), ("tab", "next"), ("shift-tab", "back"),
                                 ("ctrl-u", "clear"), ("esc", "cancel")])
                 cy = 3 + idx * 2
@@ -698,14 +827,22 @@ class Menu:
                     pass
                 scr.refresh()
                 try:
-                    ch = scr.get_wch()
+                    ch = self.getkey()
                 except KeyboardInterrupt:
                     return None
                 if ch == "\x1b":
                     return None
-                if ch in ("\n", "\r", cu.KEY_ENTER):
-                    if idx == len(fields) - 1:
-                        return vals
+                save = ch == "\x13" or (ch in ("\n", "\r", cu.KEY_ENTER) and idx == len(fields) - 1)  # ctrl-s
+                if save:
+                    try:
+                        return submit(list(vals)) if submit else vals
+                    except SshmError as e:
+                        error = str(e)
+                        continue
+                error = ""
+                if isinstance(ch, tuple):
+                    vals[idx] += clean_paste(ch[1])
+                elif ch in ("\n", "\r", cu.KEY_ENTER):
                     idx += 1
                 elif ch in ("\t", cu.KEY_DOWN):
                     idx = (idx + 1) % len(fields)
@@ -715,8 +852,6 @@ class Menu:
                     vals[idx] = vals[idx][:-1]
                 elif ch == "\x15":  # ctrl-u
                     vals[idx] = ""
-                elif ch == "\x13":  # ctrl-s
-                    return vals
                 elif isinstance(ch, str) and ch.isprintable():
                     vals[idx] += ch
         finally:
@@ -726,11 +861,13 @@ class Menu:
         """Leave the menu, run an interactive command, then come back."""
         self.cu.def_prog_mode()
         self.cu.endwin()
+        set_bracketed_paste(False)
         try:
             rc = subprocess.call(argv)
             input("\nPress Enter to go back to sshm...")
         except KeyboardInterrupt:
             rc = 130
+        set_bracketed_paste(True)
         self.cu.reset_prog_mode()
         self.scr.refresh()
         return rc
@@ -739,9 +876,13 @@ class Menu:
 def interactive():
     import curses
     os.environ.setdefault("ESCDELAY", "25")
-    result = curses.wrapper(lambda scr: Menu(scr).run())
-    if result and result[0] == "connect":
-        os.execvp("ssh", ["ssh", result[1]])
+    set_bracketed_paste(True)
+    try:
+        argv = curses.wrapper(lambda scr: Menu(scr).run())
+    finally:
+        set_bracketed_paste(False)
+    if argv:
+        os.execvp(argv[0], argv)
 
 
 # ---------------------------------------------------------------- CLI commands
@@ -856,10 +997,12 @@ def cmd_keys_push(args):
     os.execvp(argv[0], argv)
 
 
-def connect(alias, extra):
-    if not find_block(parse_config(), alias):
-        die(f"no saved host '{alias}' (see: sshm ls)")
-    os.execvp("ssh", ["ssh", alias, *extra])
+def connect(target, extra):
+    """Connect to a saved alias, or directly to an unsaved [user@]host[:port]."""
+    argv = direct_argv(target)
+    if not find_block(parse_config(), target):
+        print(f"sshm: '{target}' is not a saved host; connecting directly", file=sys.stderr)
+    os.execvp("ssh", argv + extra)
 
 
 def build_parser():
